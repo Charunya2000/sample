@@ -1,0 +1,13 @@
+{
+  "rules": [
+    {
+      "categories": ["abbreviation", "capitalization"],
+      "summary": "Concise, actionable rule with conditions",
+      "example": {
+        "correct": "Compliant usage",
+        "incorrect": "Noncompliant usage"
+      },
+    }
+  ]
+}
+content and rule Id ne
