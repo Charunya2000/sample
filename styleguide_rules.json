@@ -1,0 +1,47 @@
+{
+  "rules": [
+    
+    {
+      "rule_id": "SG-00002",
+      "categories": [
+        "clarity"
+      ],
+      "summary": "If a style guide search does not return relevant results, try alternate spellings of the term (for example, hyphenated vs. closed, singular vs. plural) before assuming no rule exists.",
+      "example": {
+        "correct": "No results for “e-visit,” so I searched “evisit” and found the entry.",
+        "incorrect": "I searched only for “e-visit,” got no results, and assumed there was no guidance."
+      },
+      "content": "If a search doesn't provide relevant results, try an alternate spelling.",
+      "page_number": 11
+    },
+    {
+      "rule_id": "SG-00003",
+      "categories": [
+        "abbreviation",
+        "clarity"
+      ],
+      "summary": "Use familiar abbreviations (such as Dr., Ave., Blvd., Jr., Sr.) as needed without definition when they are immediately recognizable to the intended audience.",
+      "example": {
+        "correct": "Dr. Smith lives on Oak Blvd.",
+        "incorrect": "Dr. Smith lives on Oak Boulevard (Dr. is spelled out unnecessarily for a familiar abbreviation)."
+      },
+      "content": "Abbreviations are shortened forms of words that often use periods to indicate omission. It’s OK to use familiar abbreviations as needed and without\ndefinition.\nDr.\nAve., Blvd.\nJr., Sr.",
+      "page_number": 15
+    },
+    {
+      "rule_id": "SG-00004",
+      "categories": [
+        "abbreviation",
+        "clarity"
+      ],
+      "summary": "Do not use abbreviations that are not immediately familiar to your audience; instead, write out the full term to avoid confusion.",
+      "example": {
+        "correct": "Please bring your insurance identification card.",
+        "incorrect": "Please bring your ins. ID card (ins. may not be immediately familiar)."
+      },
+      "content": "If an abbreviation isn’t immediately familiar to your audience, don’t use it.",
+      "page_number": 15
+    }
+    
+  ]
+}
