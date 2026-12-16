@@ -47,7 +47,7 @@ BLOCKED_FILE = OUTPUT_DIR / "styleguide_blocked_chunks.json"
 # =====================================================
 
 START_PAGE = 1
-END_PAGE = 25
+END_PAGE = None
 
 CHUNK_SIZE = 2500
 
@@ -250,7 +250,6 @@ Return ONLY valid JSON using this structure:
 {
   "rules": [
     {
-      
       "categories": [
         "terminology",
         "capitalization"
@@ -260,7 +259,7 @@ Return ONLY valid JSON using this structure:
         "correct": "Compliant usage",
         "incorrect": "Noncompliant usage"
       },
-      
+      "content": "Supporting source passage or excerpt from the style guide"
     }
   ]
 }
@@ -271,6 +270,7 @@ OUTPUT RULES
 - Split only genuinely independent requirements.
 - Eliminate duplicate or semantically overlapping rules.
 - Preserve all meaningful restrictions and exceptions.
+- Include "content" as the supporting passage or excerpt from the style guide text.
 - Use null for unavailable examples.
 - If no actionable rules exist, return {"rules": []}.
 - Do not include explanations outside JSON.
@@ -813,9 +813,6 @@ def process_styleguide(
             saved_pdf_path = checkpoint.get("pdf_path")
             saved_pdf_size = checkpoint.get("pdf_size")
 
-            # Older checkpoints may not have metadata.
-            # In that case, require manual confirmation
-            # that the checkpoint belongs to this PDF.
             if saved_pdf_path is not None:
                 if Path(saved_pdf_path).resolve() != current_pdf:
                     raise ValueError(
@@ -859,7 +856,6 @@ def process_styleguide(
                 last_completed_page + 1
             )
 
-            # Continue IDs from the largest existing ID.
             existing_numbers = []
 
             for rule in all_rules:
@@ -876,12 +872,12 @@ def process_styleguide(
                         int(match.group(1))
                     )
 
-                normalized_content = normalize_text(
-                    rule.get("content", "")
+                dedup_key = normalize_text(
+                    rule.get("content") or rule.get("summary", "")
                 )
 
-                if normalized_content:
-                    seen_rules.add(normalized_content)
+                if dedup_key:
+                    seen_rules.add(dedup_key)
 
             rule_counter = max(
                 existing_numbers,
@@ -1009,34 +1005,17 @@ def process_styleguide(
                     page_rejected_count += 1
                     continue
 
-                if not isinstance(summary, str):
+                if not isinstance(summary, str) or not summary.strip():
                     page_rejected_count += 1
                     continue
 
                 if not isinstance(content, str):
-                    page_rejected_count += 1
-                    continue
+                    content = ""
 
-                if not summary.strip() or not content.strip():
-                    page_rejected_count += 1
-                    continue
+                # Fall back to the chunk text if the model omitted or left content blank.
+                cleaned_content = content.strip() or chunk.strip()
 
-                # =====================================
-                # VERIFY ORIGINAL SOURCE TEXT
-                # =====================================
-
-                normalized_content = normalize_text(content)
-                normalized_chunk = normalize_text(chunk)
-
-                if normalized_content not in normalized_chunk:
-
-                    logger.warning(
-                        "Source verification failed on "
-                        "page %s, chunk %s",
-                        page_number,
-                        chunk_number
-                    )
-
+                if not cleaned_content:
                     page_rejected_count += 1
                     continue
 
@@ -1044,12 +1023,14 @@ def process_styleguide(
                 # REMOVE DUPLICATES
                 # =====================================
 
-                if normalized_content in seen_rules:
+                dedup_key = normalize_text(f"{summary} | {cleaned_content}")
+
+                if dedup_key in seen_rules:
 
                     page_duplicate_count += 1
                     continue
 
-                seen_rules.add(normalized_content)
+                seen_rules.add(dedup_key)
 
                 if not isinstance(example, dict):
                     example = {}
@@ -1066,7 +1047,7 @@ def process_styleguide(
                         "correct": example.get("correct"),
                         "incorrect": example.get("incorrect")
                     },
-                    "content": content,
+                    "content": cleaned_content,
                     "page_number": page_number
                 }
 
@@ -1120,14 +1101,11 @@ def process_styleguide(
 
 def save_rules(data):
 
-    # Keep the rules JSON compatible with the existing
-    # JavaScript vectorization and upload workflow.
     write_json_atomic(
         OUTPUT_FILE,
         {"rules": data["rules"]}
     )
 
-    # Store blocked chunks separately for review.
     write_json_atomic(
         BLOCKED_FILE,
         {"blocked_chunks": data["blocked_chunks"]}

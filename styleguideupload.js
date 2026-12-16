@@ -1,10 +1,13 @@
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { basename, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, resolve } from 'node:path';
+import { readFile } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { parseArgs } from 'node:util';
-import { convertPdfToDocuments } from './pdfparser.js';
 
 const INDEX_NAME = 'cmat-styleguide';
-const DEFAULT_PDF_PATH = fileURLToPath(new URL('./KP STYLE GUIDE.pdf', import.meta.url));
+const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
+const DEFAULT_RULES_PATH = resolve(SCRIPT_DIR, './styleguide_rules.json');
 const BATCH_SIZE = 16;
 const SETTING_NAMES = {
   searchEndpoint: 'searchEndpoint.new.t3',
@@ -15,6 +18,43 @@ const SETTING_NAMES = {
 
 function logProgress(detail) {
   console.log(JSON.stringify({ kpmsg: { id: 'AI_PORTAL_NOTEBOOK', name: 'styleguideUpload', detail } }));
+}
+
+/**
+ * Resolves a package across CWD, the script's directory, and known orchestrator/app folders
+ * so running from a different directory (e.g., UI folder) still finds installed packages.
+ */
+async function importPackage(specifier) {
+  try {
+    return await import(specifier);
+  } catch (err) {
+    const candidateBases = [
+      process.cwd(),
+      SCRIPT_DIR,
+      resolve(SCRIPT_DIR, '..'),
+      resolve(SCRIPT_DIR, '../..'),
+      resolve(SCRIPT_DIR, '../../..'),
+      resolve(SCRIPT_DIR, '../../../..')
+    ];
+
+    for (const base of candidateBases) {
+      const candidateEntry = resolve(base, 'package.json');
+      if (existsSync(candidateEntry)) {
+        try {
+          const req = createRequire(candidateEntry);
+          const resolvedPath = req.resolve(specifier);
+          return await import(pathToFileURL(resolvedPath).href);
+        } catch {
+          // Try next candidate base
+        }
+      }
+    }
+
+    throw new Error(
+      `Cannot resolve package "${specifier}" from "${process.cwd()}" or "${SCRIPT_DIR}". ` +
+      `Ensure "${specifier}" is installed in the project's node_modules. Original error: ${err.message}`
+    );
+  }
 }
 
 function getSettings(envName) {
@@ -30,7 +70,8 @@ async function loadSettings(requireEmbeddings) {
   const required = requireEmbeddings ? Object.keys(SETTING_NAMES) : ['searchEndpoint', 'searchKey'];
   let settings = getSettings(envName);
   if (required.some(key => !settings[key]) && profileEnv === envName) {
-    const { setProcessEnvironment } = await import('../../../../scripts/configActions.js');
+    const configModulePath = resolve(SCRIPT_DIR, '../../../../scripts/configActions.js');
+    const { setProcessEnvironment } = await import(pathToFileURL(configModulePath).href);
     await setProcessEnvironment();
     settings = getSettings(envName);
   }
@@ -41,7 +82,7 @@ async function loadSettings(requireEmbeddings) {
 
 async function openIndex(requireEmbeddings) {
   const settings = await loadSettings(requireEmbeddings);
-  const { AzureKeyCredential, SearchClient, SearchIndexClient } = await import('@azure/search-documents');
+  const { AzureKeyCredential, SearchClient, SearchIndexClient } = await importPackage('@azure/search-documents');
   const credential = new AzureKeyCredential(settings.searchKey);
   const index = await new SearchIndexClient(settings.searchEndpoint, credential).getIndex(INDEX_NAME);
   const searchClient = new SearchClient(settings.searchEndpoint, INDEX_NAME, credential);
@@ -89,7 +130,7 @@ function getIndexMapping(index, contentField, vectorField) {
   const vectorFields = index.fields.filter(field => field.type === 'Collection(Edm.Single)'
     && Number.isInteger(field.vectorSearchDimensions) && field.vectorSearchDimensions > 0);
   const vector = selectField(vectorFields, [`${content.name}_vector`, 'content_vector', 'text_vector', 'chunk_vector', 'embedding', 'vector'], vectorField, '--vector-field');
-  const chunk = findNamedField(index.fields.filter(field => ['Edm.Int32', 'Edm.Int64'].includes(field.type)), ['chunk_number']);
+  const chunk = findNamedField(index.fields.filter(field => ['Edm.Int32', 'Edm.Int64'].includes(field.type)), ['chunk_number', 'page_number']);
 
   return { key, content: content.name, vector: vector.name, dimensions: vector.vectorSearchDimensions, title: title?.name, chunk: chunk?.name };
 }
@@ -105,10 +146,80 @@ async function inspectIndex() {
   };
 }
 
+function resolveRulesPath(explicitPath) {
+  const candidate = explicitPath?.trim() || process.env.STYLE_GUIDE_JSON_PATH?.trim();
+  if (!candidate) return DEFAULT_RULES_PATH;
+  //return resolve(candidate);
+  return isAbsolute(candidate) ? resolve(candidate) : resolve(SCRIPT_DIR, candidate);
+}
+
+/**
+ * Builds the text to embed strictly from `summary` and `example` (`correct` / `incorrect`).
+ */
+export function buildEmbeddingText(rule) {
+  const parts = [];
+  const summary = typeof rule?.summary === 'string' ? rule.summary.trim() : '';
+  if (summary) {
+    parts.push(`Summary: ${summary}`);
+  }
+
+  const example = rule?.example;
+  if (example && typeof example === 'object') {
+    if (typeof example.correct === 'string' && example.correct.trim()) {
+      parts.push(`Example (correct): ${example.correct.trim()}`);
+    }
+    if (typeof example.incorrect === 'string' && example.incorrect.trim()) {
+      parts.push(`Example (incorrect): ${example.incorrect.trim()}`);
+    }
+  } else if (typeof example === 'string' && example.trim()) {
+    parts.push(`Example: ${example.trim()}`);
+  }
+
+  return parts.join('\n');
+}
+
+export async function loadStyleGuideRules(rulesPath) {
+  const resolvedPath = resolveRulesPath(rulesPath);
+  const raw = await readFile(resolvedPath, 'utf8');
+  const parsed = JSON.parse(raw);
+  const rules = Array.isArray(parsed) ? parsed : parsed?.rules;
+  if (!Array.isArray(rules)) {
+    throw new Error(`Invalid rules JSON format in ${basename(resolvedPath)}: expected a "rules" array.`);
+  }
+
+  const invalidRuleIds = [];
+  const missingEmbedTextIds = [];
+
+  const documents = rules.map((rule, index) => {
+    const id = typeof rule?.rule_id === 'string' && rule.rule_id.trim() ? rule.rule_id.trim() : '';
+    if (!id) {
+      invalidRuleIds.push(`index ${index}`);
+    }
+    const embeddingText = buildEmbeddingText(rule);
+    if (!embeddingText) {
+      missingEmbedTextIds.push(id || `index ${index}`);
+    }
+    return {
+      id,
+      embeddingText,
+      title: id,
+      chunkNumber: Number.isInteger(rule?.page_number) ? rule.page_number : index + 1
+    };
+  });
+
+  return {
+    resolvedPath,
+    documents,
+    ruleCount: rules.length,
+    invalidRuleIds,
+    missingEmbedTextIds
+  };
+}
+
 function buildUploadDocument(doc, vector, mapping) {
   const payload = {
     [mapping.key]: doc.id,
-    [mapping.content]: doc.content,
+    [mapping.content]: doc.embeddingText,
     [mapping.vector]: vector
   };
   if (mapping.title) payload[mapping.title] = doc.title;
@@ -116,27 +227,31 @@ function buildUploadDocument(doc, vector, mapping) {
   return payload;
 }
 
-export async function vectorizeAndUploadStyleGuide({ pdfPath = DEFAULT_PDF_PATH, dryRun = false, contentField, vectorField } = {}) {
-  const { documents, pageCount, pagesWithoutText, exampleLabels } = await convertPdfToDocuments(pdfPath);
+export async function vectorizeAndUploadStyleGuide({ rulesPath, dryRun = false, contentField, vectorField } = {}) {
+  const { resolvedPath, documents, ruleCount, invalidRuleIds, missingEmbedTextIds } = await loadStyleGuideRules(rulesPath);
   const result = {
     indexName: INDEX_NAME,
-    pdf: basename(pdfPath),
-    pageCount,
-    pagesWithoutText,
-    exampleLabels,
+    rulesFile: basename(resolvedPath),
+    rulesPath: resolvedPath,
+    ruleCount,
+    invalidRuleIds,
+    missingEmbedTextIds,
     chunks: documents.length,
     uploaded: 0
   };
   logProgress({ stage: 'parsed', dryRun, ...result });
-  if (!documents.length || pagesWithoutText.length) {
-    throw new Error('PDF text is missing on one or more pages. Review the extraction before uploading.');
+
+  if (!documents.length || invalidRuleIds.length || missingEmbedTextIds.length) {
+    throw new Error(
+      `Rules validation failed in ${basename(resolvedPath)} (invalid ids: ${invalidRuleIds.join(', ') || 'none'}; missing summary/example text: ${missingEmbedTextIds.join(', ') || 'none'}).`
+    );
   }
   if (dryRun) return result;
 
   const { settings, index, searchClient } = await openIndex(true);
   const mapping = getIndexMapping(index, contentField, vectorField);
   logProgress({ stage: 'index-mapping', indexName: INDEX_NAME, envName: settings.envName, ...mapping });
-  const { AzureOpenAI } = await import('openai');
+  const { AzureOpenAI } = await importPackage('openai');
   // Use the portal's Azure embedding deployment, as in uploadknowledgebase.js.
   // The Next.js vectorizePrompt node depends on application-only imports.
   const embedClient = new AzureOpenAI({
@@ -152,7 +267,7 @@ export async function vectorizeAndUploadStyleGuide({ pdfPath = DEFAULT_PDF_PATH,
     const batch = documents.slice(offset, offset + BATCH_SIZE);
     const response = await embedClient.embeddings.create({
       model: 'text-embedding-ada-002',
-      input: batch.map(doc => doc.content),
+      input: batch.map(doc => doc.embeddingText),
       encoding_format: 'float'
     });
     const vectors = new Map(response.data.map(item => [item.index, item.embedding]));
@@ -183,17 +298,17 @@ export async function vectorizeAndUploadStyleGuide({ pdfPath = DEFAULT_PDF_PATH,
 async function matchUploadedChunk(searchClient, doc, contentField) {
   try {
     const stored = await searchClient.getDocument(doc.id, { selectedFields: [contentField] });
-    return stored[contentField] === doc.content ? 'matches' : 'changed';
+    return stored[contentField] === doc.embeddingText ? 'matches' : 'changed';
   } catch (error) {
     if (error.statusCode === 404) return 'missing';
     throw error;
   }
 }
 
-async function deleteStyleGuideUpload({ pdfPath = DEFAULT_PDF_PATH, dryRun = false, contentField = 'embedding_text' } = {}) {
-  const { documents, pagesWithoutText } = await convertPdfToDocuments(pdfPath);
-  if (!documents.length || pagesWithoutText.length) {
-    throw new Error('The PDF could not be fully read. Use the same PDF as the upload.');
+async function deleteStyleGuideUpload({ rulesPath, dryRun = false, contentField = 'embedding_text' } = {}) {
+  const { resolvedPath, documents, invalidRuleIds, missingEmbedTextIds } = await loadStyleGuideRules(rulesPath);
+  if (!documents.length || invalidRuleIds.length || missingEmbedTextIds.length) {
+    throw new Error('The rules JSON could not be fully read. Use the same rules JSON as the upload.');
   }
 
   const { settings, index, searchClient } = await openIndex(false);
@@ -202,7 +317,7 @@ async function deleteStyleGuideUpload({ pdfPath = DEFAULT_PDF_PATH, dryRun = fal
   const field = index.fields.find(candidate => candidate.name === contentField && candidate.type === 'Edm.String' && !candidate.hidden && !candidate.key);
   if (!field) throw new Error(`Cannot verify uploaded content in index field ${contentField}.`);
 
-  const result = { indexName: INDEX_NAME, envName: settings.envName, pdf: basename(pdfPath), chunks: documents.length, matched: 0, missing: 0, changed: 0, deleted: 0 };
+  const result = { indexName: INDEX_NAME, envName: settings.envName, rulesFile: basename(resolvedPath), chunks: documents.length, matched: 0, missing: 0, changed: 0, deleted: 0 };
   const matchingIds = [];
   for (let offset = 0; offset < documents.length; offset += BATCH_SIZE) {
     const batch = documents.slice(offset, offset + BATCH_SIZE);
@@ -241,21 +356,21 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
         'inspect-index': { type: 'boolean' },
         'content-field': { type: 'string' },
         'vector-field': { type: 'string' },
-        pdf: { type: 'string' }
+        rules: { type: 'string' }
       }
     });
     if (values['inspect-index']) {
       logProgress({ stage: 'index-schema', ...await inspectIndex() });
     } else if (values['delete-upload']) {
       const result = await deleteStyleGuideUpload({
-        pdfPath: values.pdf,
+        rulesPath: values.rules,
         dryRun: values['dry-run'],
         contentField: values['content-field']
       });
       logProgress({ stage: 'delete-completed', dryRun: values['dry-run'] === true, ...result });
     } else {
       const result = await vectorizeAndUploadStyleGuide({
-        pdfPath: values.pdf,
+        rulesPath: values.rules,
         dryRun: values['dry-run'],
         contentField: values['content-field'],
         vectorField: values['vector-field']
