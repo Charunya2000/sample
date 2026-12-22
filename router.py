@@ -1,3 +1,15 @@
+"""
+CMAT API router for the orchestration application.
+
+Registered in app/_appcourse.py with the prefix:
+
+    /api/cmat
+
+The orchestration application is started from the repository root:
+
+    python run.py
+"""
+
 
 import io
 import os
@@ -21,13 +33,11 @@ from app.cmat.qa_repository import (
     load_sessions,
     save_sessions,
 )
-
 from app.cmat.qa_batch_processor import (
     process_qa_job,
+    process_post_qa_job,
 )
-
 from app.cmat.hybrid_search import hybrid_search
-
 # ── Core parsers ─────────────────────────────────────────────────────────────
 
 # Lightweight in-memory scoring context cache (per backend process).
@@ -1936,196 +1946,431 @@ def answer_intake_question_stream(payload: dict) -> Iterator[str]:
     ]
     return call_llm_chat_stream(messages, provider=provider)
 
+def generate_track_changes(
+    original: str,
+    suggested: str,
+    provider: str | None = None,
+) -> str:
 
-def answer_qa_question(payload: dict) -> str:
-
-
-    # =====================================================
-    # STEP 1: GET INPUT
-    # =====================================================
-
-    question = str(payload.get("question") or "").strip()
-    qa_review = payload.get("qaReview") or {}
-    raw_text = str(payload.get("rawText") or "")[:60000]
-    provider = str(payload.get("provider") or "gpt")
-
-    if not question:
-        raise ValueError("RFP question cannot be empty.")
-
-    if not raw_text.strip():
-        raise ValueError("RFP response cannot be empty.")
-
-    # =====================================================
-    # STEP 2: CATEGORY EXTRACTION + HYBRID SEARCH
-    # =====================================================
-
-    # hybrid_search() automatically:
-    # 1. Calls category_extraction.py
-    # 2. Extracts applicable categories using the LLM
-    # 3. Generates an embedding for the RFP response
-    # 4. Searches existing vectors in cmat-styleguide
-    # 5. Filters rules using extracted categories
-    # 6. Returns the top 10 matching rules
-
-    search_result = hybrid_search(
-        question=question,
-        response=raw_text,
-        top_k=10,
-        candidate_limit=100
-    )
-
-    categories = search_result.get("categories", [])
-
-    retrieved_rules = search_result.get(
-        "matched_rules", []
-    )[:10]
-
-
-    # =====================================================
-    # STEP 3: SYSTEM PROMPT
-    # =====================================================
-
-    system_prompt = """
-You are an expert RFP Quality Assurance Agent specializing
-in Kaiser Permanente proposal reviews.
-OBJECTIVE:
-Evaluate the RFP response against the question across four
-weighted dimensions. Identify all actionable violations,
-provide precise corrections, and preserve the original
-meaning, facts, and commitments.
-EVALUATION DIMENSIONS:
-1. STYLE & FORMATTING (35%)
-Evaluate only the supplied applicable style categories
-using their descriptions and retrieved style guide rules.
-Category Guidelines:
-- terminology: Preferred, prohibited, and contextual terms.
-- abbreviation: Acronym expansion, first-use conventions.
-- capitalization: Proper names, titles, and product names.
-- grammar: Grammatical accuracy and sentence structure.
-- punctuation: Punctuation, hyphenation, and apostrophes.
-- formatting: Headings, bullets, spacing, tables, emphasis.
-- clarity: Conciseness, readability, and unambiguous wording.
-- inclusive_language: Inclusive, respectful language.
-- brand: Approved brand and product naming conventions.
-- medical_terminology: Correct clinical terminology.
-- health_insurance: Insurance, benefits, and plan terminology.
-- regional: Region-specific language and conventions.
-- legal_compliance: Prescribed legal wording and disclaimers.
-- accessibility: Accessible wording and document conventions.
-- citations: Citation presence, placement, and formatting.
-- numbers_dates: Numbers, dates, currency, units, and phone numbers.
-Apply retrieved rules only when relevant, considering
-audience, context, conditions, and exceptions.
-Prioritize specific retrieved rules over general guidelines.
-Cite rule IDs for rule-based findings.
-2. GRAMMATICAL ERRORS (25%)
-Identify spelling, grammar, punctuation, capitalization,
-sentence structure, and incorrect word usage.
-Flag each distinct error with its correction.
-3. COMPLETENESS (25%)
-Verify every RFP requirement is addressed directly.
-Identify missing, partial, or contradictory responses,
-including dates, commitments, conditions, attachments,
-certifications, URLs, and required forms.
-Flag unsupported assumptions and missing references.
-Specify what must be added or clarified.
-4. CLARITY & Consistency (15%)
-Identify irrelevant, vague, ambiguous, redundant, or
-overly complex language. Flag unexplained jargon.
-Recommend removing irrelevant content and using active
-voice where it improves readability.
-Prefer concise, professional, member-focused wording.
-Identify contradictions between the response, RFP question, and available supporting content.
-
-EVALUATION RULES:
-1. Use the RFP question as context; evaluate the response.
-2. Report only actual violations. Never list compliant items.
-3. Do not invent rules, facts, or commitments.
-4. Avoid duplicate findings across dimensions.
-5. Preserve original meaning and contractual commitments.
-6. For Style & Formatting, evaluate only supplied categories
- and applicable retrieved rules.
-7. Support rule-based findings with their rule IDs.
-8. Score each dimension from 0–10 based on issue severity.
-9. If no issues exist in a dimension, assign 10/10.
-10. Keep findings concise, specific, and actionable.
-
-OUTPUT FORMAT (Markdown):
-1. Style & Formatting — [X/10]
- - **Incorrect text** → **Correction** (Rule ID, if applicable)
-2. Grammatical Errors — [X/10]
- - **Error** → **Correction**
-3. Completeness — [X/10]
- - Missing/partial requirement → Required addition
-4. Clarity — [X/10]
- - **Problematic text** → **Suggested improvement**
-5. Suggested Revision
- - Suggest corrections only for specific sentences or lines
- that require changes. Do not rewrite the entire response.
- - Show the original text and its suggested correction.
- - Bold only the modified words or phrases.
- - Preserve the original meaning, facts, and commitments.
- - Do not include unchanged or compliant sentences.
- - If no changes are needed, state "No revision needed."
-6. Final Action
- - Ready for QA / Needs edits
-OUTPUT CONSTRAINTS:
-- No preamble, filler, or compliant-item commentary.
-- Bold mistakes and corrections.
-- Show only findings requiring attention.
-- Use "None" when a dimension has no violations.
-- Maximum 2000 tokens.
-"""
-
-    # =====================================================
-    # STEP 4: USER PROMPT
-    # =====================================================
-
-    user_prompt = """
-INPUTS:
-- RFP Question: {question}
-- RFP Response: {responses}
-- Applicable Style Categories: {categories}
-- Retrieved Style Rules: {retrieved_rules}
-"""
-
-    user_prompt = user_prompt.format(
-        question=question,
-        response=raw_text,
-        categories=json.dumps(
-            categories,
-            ensure_ascii=False
-        ),
-        retrieved_rules=json.dumps(
-            retrieved_rules,
-            ensure_ascii=False,
-            indent=2
+    if not original.strip() or not suggested.strip():
+        raise ValueError(
+            "Original and suggested recommendations are required."
         )
-    )
-
-    # =====================================================
-    # STEP 5: BUILD MESSAGES
-    # =====================================================
 
     messages = [
         {
             "role": "system",
-            "content": system_prompt
+            "content": (
+                "You are reviewing changes made to an RFP response. "
+                "Compare the original and suggested responses. "
+                "Provide a concise 1-2 sentence summary explaining "
+                "what information was added, removed, or modified. "
+                "Focus only on meaningful changes. "
+                "Do not introduce information that is not present "
+                "in either response. "
+                "Return only the summary."
+            ),
         },
         {
             "role": "user",
-            "content": user_prompt
-        }
+            "content": (
+                f"Original Response:\n{original}\n\n"
+                f"Suggested Response:\n{suggested}"
+            ),
+        },
     ]
+
+    summary = call_llm_chat(
+        messages=messages,
+        temperature=0.2,
+        provider=provider,
+        max_tokens=300,
+    )
+
+    return str(summary).strip()
+
+def answer_qa_question(payload: dict) -> str:
+
+    # =====================================================
+    # STEP 1: READ QUESTION AND RESPONSE
+    # =====================================================
+
+    question = str(
+        payload.get("question") or ""
+    ).strip()
+
+    raw_text = str(
+        payload.get("rawText")
+        or payload.get("response")
+        or payload.get("rfp_response")
+        or payload.get("responseText")
+        or ""
+    ).strip()[:60000]
+
+    provider = str(
+        payload.get("provider") or "gpt"
+    )
+
+    if not question:
+        raise ValueError(
+            "RFP question cannot be empty."
+        )
+
+    if not raw_text:
+        raise ValueError(
+            "RFP response cannot be empty."
+        )
+
+    print(
+        "[CMAT QA][START]",
+        {
+            "questionPreview": question[:150],
+            "responsePreview": raw_text[:150],
+            "responseLength": len(raw_text),
+            "provider": provider,
+        },
+        flush=True,
+    )
+
+    # =====================================================
+    # STEP 2: CATEGORY EXTRACTION AND RULE RETRIEVAL
+    # =====================================================
+
+    print(
+        "[CMAT QA][RETRIEVAL START]",
+        {
+            "topK": 6,
+            "candidateLimit": 100,
+        },
+        flush=True,
+    )
+
+    # No fallback.
+    # Any category extraction or Azure Search error
+    # propagates to the existing batch retry mechanism.
+
+    search_result = hybrid_search(
+        question=question,
+        response=raw_text,
+        top_k=6,
+        candidate_limit=100,
+    )
+
+    categories = search_result.get(
+        "categories", []
+    )
+
+    retrieved_rules = search_result.get(
+        "matched_rules", []
+    )[:6]
+
+    print(
+        "[CMAT QA][RETRIEVAL COMPLETE]",
+        {
+            "categories": categories,
+            "categoryCount": len(categories),
+            "retrievedRuleCount": len(retrieved_rules),
+            "ruleIds": [
+                rule.get("rule_id")
+                for rule in retrieved_rules
+            ],
+        },
+        flush=True,
+    )
+
+    # =====================================================
+    # STEP 3: BUILD QA SYSTEM PROMPT
+    # =====================================================
+
+    system_prompt = """
+You are an expert RFP Quality Assurance Agent
+specializing in Kaiser Permanente proposal reviews.
+
+Evaluate the supplied RFP response against the question.
+
+Evaluate these four dimensions:
+
+1. Style & Formatting (35%)
+2. Grammatical Errors (25%)
+3. Completeness (25%)
+4. Clarity (15%)
+
+STYLE & FORMATTING:
+
+Evaluate the response using the supplied applicable
+style categories and retrieved style-guide rules.
+
+Apply a retrieved rule only when it is relevant
+to the actual response.
+
+Respect each rule's conditions and exceptions.
+
+Cite the relevant rule ID when reporting a
+style-guide violation.
+
+Do not invent style-guide rules.
+
+GRAMMATICAL ERRORS:
+
+Identify grammatical, spelling, punctuation,
+and sentence-structure errors.
+
+COMPLETENESS:
+
+Check whether every requirement in the RFP
+question has been addressed.
+
+Identify missing, partial, or contradictory
+information.
+
+CLARITY:
+
+Identify vague, irrelevant, ambiguous,
+or unnecessarily complex wording.
+
+EVALUATION RULES:
+
+- Evaluate the response using the question as context.
+- Report only actual violations.
+- Do not list compliant items as problems.
+- Do not invent facts, rules, or commitments.
+- Avoid duplicate findings.
+- Preserve the original meaning.
+- Score each dimension from 0 to 10.
+- Assign 10/10 when no issues exist.
+- Keep recommendations concise and actionable.
+
+OUTPUT FORMAT:
+
+1. **Style & Formatting — [X/10]**
+   - Incorrect text → correction (Rule ID)
+
+2. **Grammatical Errors — [X/10]**
+   - Error → correction
+
+3. **Completeness — [X/10]**
+   - Missing requirement → required addition
+
+4. **Clarity — [X/10]**
+   - Problematic text → suggested improvement
+
+5. **Suggested revision**
+   - Show only sentences requiring changes.
+   - Preserve meaning and commitments.
+   - Bold modified words or phrases.
+   - If no changes are needed, say:
+     No revision needed.
+
+6. **Final action**
+   - Ready for QA / Needs edits
+
+Do not include a preamble.
+"""
+
+    # =====================================================
+    # STEP 4: BUILD USER PROMPT
+    # =====================================================
+
+    user_prompt = """
+RFP Question:
+{question}
+
+RFP Response:
+{response}
+
+Applicable Style Categories:
+{categories}
+
+Retrieved Style Guide Rules:
+{retrieved_rules}
+""".format(
+        question=question,
+        response=raw_text,
+        categories=json.dumps(
+            categories,
+            ensure_ascii=False,
+        ),
+        retrieved_rules=json.dumps(
+            retrieved_rules,
+            ensure_ascii=False,
+            indent=2,
+        ),
+    )
+
+    # =====================================================
+    # STEP 5: LOG PROMPT CONTEXT
+    # =====================================================
+
+    print(
+        "[CMAT QA][PROMPT CONTEXT]",
+        {
+            "questionLength": len(question),
+            "responseLength": len(raw_text),
+            "categories": categories,
+            "ruleIds": [
+                rule.get("rule_id")
+                for rule in retrieved_rules
+            ],
+            "systemPromptLength": len(system_prompt),
+            "userPromptLength": len(user_prompt),
+        },
+        flush=True,
+    )
 
     # =====================================================
     # STEP 6: CALL EXISTING QA LLM
     # =====================================================
 
-    return call_llm_chat(
-        messages,
-        provider=provider
+    messages = [
+        {
+            "role": "system",
+            "content": system_prompt,
+        },
+        {
+            "role": "user",
+            "content": user_prompt,
+        },
+    ]
+
+    print(
+        "[CMAT QA][LLM START]",
+        {
+            "provider": provider,
+            "messageCount": len(messages),
+            "retrievedRuleCount": len(retrieved_rules),
+        },
+        flush=True,
     )
+
+    answer = call_llm_chat(
+        messages,
+        provider=provider,
+    )
+
+    print(
+        "[CMAT QA][LLM COMPLETE]",
+        {
+            "answerLength": len(str(answer or "")),
+            "answerPreview": str(answer or "")[:300],
+        },
+        flush=True,
+    )
+
+    return answer
+
+
+def compare_postqa_question(
+    payload: dict,
+) -> str:
+    question = str(
+        payload.get("question") or ""
+    ).strip()
+
+    postqa_response = str(
+        payload.get("postqaResponse") or ""
+    ).strip()
+
+    preqa_final_answer = str(
+        payload.get("preqaFinalAnswer") or ""
+    ).strip()
+
+    preqa_review = str(
+        payload.get("preqaAiReviewRawText") or ""
+    ).strip()
+
+    provider = str(
+        payload.get("provider") or "gpt"
+    )
+
+    if not question:
+        raise ValueError(
+            "Post-QA question is required."
+        )
+
+    if not preqa_review:
+        raise ValueError(
+            "Pre-QA AI review is required "
+            "for Post-QA comparison."
+        )
+
+    messages = [
+        {
+            "role": "system",
+            "content": (
+                "You are a CMAT Post-QA comparison analyst. "
+                "Compare the revised Post-QA response against "
+                "the original Pre-QA AI review, recommendations, "
+                "and final answer when available. "
+                "Identify which recommendations were addressed, "
+                "which remain unresolved, and any new suggestions. "
+                "Evaluate each original recommendation using evidence "
+                "from the revised Post-QA response. "
+                "Do not invent facts or assume changes were made "
+                "without evidence. "
+                "Return a JSON object with exactly these keys: "
+                "addressed (list of strings), "
+                "not_addressed (list of strings), "
+                "new_suggestions (list of strings), "
+                "addressed_pct (integer 0-100), "
+                "not_addressed_pct (integer 0-100), "
+                "overall_summary (string). "
+                "Calculate percentages based on the number of "
+                "applicable original recommendations addressed "
+                "and not addressed. "
+                "The percentages must add up to 100 when there "
+                "are applicable recommendations. "
+                "Return valid JSON only, without Markdown fences."
+            ),
+        },
+        {
+            "role": "user",
+            "content": json.dumps(
+                {
+                    "question": question,
+                    "postqaResponse":
+                        postqa_response,
+                    "preqaFinalAnswer":
+                        preqa_final_answer,
+                    "preqaAiReviewRawText":
+                        preqa_review,
+                },
+                ensure_ascii=False,
+            ),
+        },
+    ]
+
+    result = call_llm_chat(
+        messages,
+        temperature=0.1,
+        provider=provider,
+        max_tokens=1800,
+    )
+
+    result = str(result or "").strip()
+
+    if not result:
+        raise ValueError(
+            "Post-QA comparison returned "
+            "an empty response."
+        )
+
+    invalid_markers = [
+        "no response generated from the assistant",
+        "your request could not be processed",
+        "{contextsection}",
+    ]
+
+    if any(
+        marker in result.lower()
+        for marker in invalid_markers
+    ):
+        raise ValueError(
+            "Post-QA comparison returned "
+            "an invalid AI response."
+        )
+
+    return result
+
 def answer_qa_question_stream(payload: dict) -> Iterator[str]:
     question = str(payload.get("question") or "").strip()
     qa_review = payload.get("qaReview") or {}
@@ -2152,6 +2397,7 @@ def answer_qa_question_stream(payload: dict) -> Iterator[str]:
         },
     ]
     return call_llm_chat_stream(messages, provider=provider)
+
 
 
 def extract_qa_items_with_llm(payload: dict) -> dict:
@@ -3086,15 +3332,20 @@ class QaChatRequest(BaseModel):
     rawText: str = ""
     provider: str = "gpt"
 
+class TrackChangesRequest(BaseModel):
+    documentId: str
+    questionNumber: str
+    nuid: str
+
 class ExtractQaItemsRequest(BaseModel):
     rawText: str = ""
     provider: str = "gpt"
 
 
-class CompareQaReviewsRequest(BaseModel):
-    question: str = ""
-    preQaReview: str = ""
-    currentReview: str = ""
+# class CompareQaReviewsRequest(BaseModel):
+#     question: str = ""
+#     preQaReview: str = ""
+#     currentReview: str = ""
 
 
 class ScoringChatRequest(BaseModel):
@@ -3255,44 +3506,85 @@ async def qa_chat_stream(request: QaChatRequest):
         },
     )
 
-@cmat_router.post("/compare")
-async def compare_qa_reviews(request: CompareQaReviewsRequest):
-    messages = [
-        {
-            "role": "system",
-            "content": (
-                "You are a QA audit analyst. You compare a Pre-QA review against a current review "
-                "for the same RFP question to assess what has been addressed, what has not, and "
-                "what was newly suggested. Respond only with a valid JSON object."
-            ),
-        },
-        {
-            "role": "user",
-            "content": json.dumps(
-                {
-                    "question": request.question,
-                    "preQaReview": request.preQaReview,
-                    "currentReview": request.currentReview,
-                    "instructions": (
-                        "Return a JSON object with exactly these keys: "
-                        "addressed (list of strings), "
-                        "not_addressed (list of strings), "
-                        "new_suggestions (list of strings), "
-                        "addressed_pct (integer 0-100), "
-                        "not_addressed_pct (integer 0-100), "
-                        "overall_summary (string)."
-                    ),
-                },
-                ensure_ascii=False,
-            ),
-        },
-    ]
-    raw = call_llm_chat(messages, temperature=0.1, provider="gpt", max_tokens=1200)
-    raw = re.sub(r"^```[a-z]*\s*|\s*```$", "", raw.strip(), flags=re.IGNORECASE)
-    try:
-        return json.loads(raw)
-    except Exception:
-        return {"raw": raw, "parse_error": True}
+@cmat_router.post("/track-changes")
+async def track_changes(request: TrackChangesRequest):
+
+    job = get_job(
+        request.documentId,
+        nuid=request.nuid,
+    )
+
+    if not job:
+        raise HTTPException(
+            status_code=404,
+            detail="QA document not found",
+        )
+
+    qa_item = next(
+        (
+            item
+            for item in job.get("rawResponse", [])
+            if str(item.get("questionNumber"))
+            == str(request.questionNumber)
+        ),
+        None,
+    )
+
+    if qa_item is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Question not found",
+        )
+
+    return {
+        "questionNumber": request.questionNumber,
+        "question": qa_item.get("question", ""),
+        "aiRecommendationOriginal":
+            qa_item.get("aiRecommendationOriginal", ""),
+        "aiRecommendationSuggested":
+            qa_item.get("aiRecommendationSuggested", ""),
+        "summaryChanges":
+            qa_item.get("summaryChanges", ""),
+    }
+
+# @cmat_router.post("/compare")
+# async def compare_qa_reviews(request: CompareQaReviewsRequest):
+#     messages = [
+#         {
+#             "role": "system",
+#             "content": (
+#                 "You are a QA audit analyst. You compare a Pre-QA review against a current review "
+#                 "for the same RFP question to assess what has been addressed, what has not, and "
+#                 "what was newly suggested. Respond only with a valid JSON object."
+#             ),
+#         },
+#         {
+#             "role": "user",
+#             "content": json.dumps(
+#                 {
+#                     "question": request.question,
+#                     "preQaReview": request.preQaReview,
+#                     "currentReview": request.currentReview,
+#                     "instructions": (
+#                         "Return a JSON object with exactly these keys: "
+#                         "addressed (list of strings), "
+#                         "not_addressed (list of strings), "
+#                         "new_suggestions (list of strings), "
+#                         "addressed_pct (integer 0-100), "
+#                         "not_addressed_pct (integer 0-100), "
+#                         "overall_summary (string)."
+#                     ),
+#                 },
+#                 ensure_ascii=False,
+#             ),
+#         },
+#     ]
+#     raw = call_llm_chat(messages, temperature=0.1, provider="gpt", max_tokens=1200)
+#     raw = re.sub(r"^```[a-z]*\s*|\s*```$", "", raw.strip(), flags=re.IGNORECASE)
+#     try:
+#         return json.loads(raw)
+#     except Exception:
+#         return {"raw": raw, "parse_error": True}
 
 @cmat_router.post("/extract-qa-items")
 async def extract_qa_items(request: ExtractQaItemsRequest):
@@ -3870,13 +4162,38 @@ async def save_qa_sessions(
                 current_status == "pending"
                 and question_count > 0
             ):
-                background_tasks.add_task(
-                    process_qa_job,
-                    document_id,
-                    nuid,
-                    answer_qa_question,
-                    "gpt",
-                )
+                if (
+                    job.get("isPreQA") is False
+                    and job.get("preQARefDocumentId")
+                ):
+                    background_tasks.add_task(
+                        process_post_qa_job,
+                        document_id,
+                        nuid,
+                        compare_postqa_question,
+                        "gpt",
+                    )
+
+                    print(
+                        "[CMAT POST-QA][SCHEDULED]",
+                        {
+                            "documentId": document_id,
+                            "preQARefDocumentId":
+                                job.get("preQARefDocumentId"),
+                            "questionCount": question_count,
+                        },
+                    )
+
+                else:
+                    # Preserve existing Pre-QA and
+                    # non-reference QA processing.
+                    background_tasks.add_task(
+                        process_qa_job,
+                        document_id,
+                        nuid,
+                        answer_qa_question,
+                        "gpt",
+                    )
 
                 print(
                     "[CMAT QA SCHEDULE] "
@@ -4003,14 +4320,37 @@ def get_qa_job_status(
         "processedQuestionCount": sum(
             1
             for item in items
-            if item.get("reviewStatus")
-            == "completed"
+            if (
+                bool(
+                    str(
+                        item.get("postqaComparison") or ""
+                    ).strip()
+                )
+                if (
+                    job.get("isPreQA") is False
+                    and job.get("preQARefDocumentId")
+                )
+                else item.get("reviewStatus") == "completed"
+            )
         ),
-        "failedQuestionCount": sum(
-            1
-            for item in items
-            if item.get("reviewStatus")
-            == "error"
+        "failedQuestionCount": (
+            sum(
+                1
+                for item in items
+                if not str(
+                    item.get("postqaComparison") or ""
+                ).strip()
+            )
+            if (
+                job.get("isPreQA") is False
+                and job.get("preQARefDocumentId")
+                and job.get("status") == "error"
+            )
+            else sum(
+                1
+                for item in items
+                if item.get("reviewStatus") == "error"
+            )
         ),
         "totalQuestionCount": len(
             items
@@ -4122,20 +4462,35 @@ async def retry_qa_job(
                 "completed."
             ),
         }
-
-    background_tasks.add_task(
-        process_qa_job,
-        document_id,
-        nuid,
-        answer_qa_question,
-        provider,
-    )
+    # Route retries to the correct processor.
+    if (
+        job.get("isPreQA") is False
+        and job.get("preQARefDocumentId")
+    ):
+        background_tasks.add_task(
+            process_post_qa_job,
+            document_id,
+            nuid,
+            compare_postqa_question,
+            provider,
+        )
+    else:
+        # Existing Pre-QA and non-reference processing.
+        background_tasks.add_task(
+            process_qa_job,
+            document_id,
+            nuid,
+            answer_qa_question,
+            provider,
+        )
 
     return {
         "ok": True,
         "documentId": document_id,
         "status": "queued-for-retry",
-    }    
+    }
+
+        
 @cmat_router.get("/health")
 def health():
     tesseract_cmd = resolve_tesseract_path()
