@@ -277,6 +277,8 @@ export async function answerCustomIntakeQuestion({ question, profile, complexity
   return data.answer || data.text || "";
 }
 
+
+
 export async function parseFilesWithBackend({ files, filePassword = "" }) {
   if (!INGESTION_API_URL) throw new Error("VITE_INGESTION_API_URL is not configured");
   const extractUrl = INGESTION_API_URL.replace(/\/extract-profile\/?$/, "/extract");
@@ -347,6 +349,8 @@ export async function answerTrackChangesQuestion({
   documentId,
   questionNumber,
   nuid,
+  original,
+  updated,
 }) {
   if (!INGESTION_API_URL) {
     throw new Error("VITE_INGESTION_API_URL is not configured");
@@ -356,30 +360,37 @@ export async function answerTrackChangesQuestion({
     .replace(/\/extract-profile\/?$/, "/track-changes")
     .replace(/\/extract\/?$/, "/track-changes");
 
-  const response = await fetchWithFallback(url, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      ...(INGESTION_API_KEY
-        ? { Authorization: `Bearer ${INGESTION_API_KEY}` }
-        : {}),
-    },
-    body: JSON.stringify({
-      documentId,
-      questionNumber: String(questionNumber),
-      nuid,
-    }),
-  });
+  const response = await fetch("/api/cmat/track-changes", {
+  method: "POST",
+  headers: {
+    "Content-Type": "application/json",
+  },
+  credentials: "same-origin",
+  redirect: "manual",
+  body: JSON.stringify({
+    documentId,
+    questionNumber: String(questionNumber),
+    nuid,
+    original,
+    updated,
+  }),
+});
 
-  if (!response.ok) {
-    throw new Error(
-      `Track Changes API failed: ${response.status} ${response.statusText}`
-    );
-  }
+if (response.type === "opaqueredirect") {
+  throw new Error(
+    "Track Changes authentication expired. Please sign in again."
+  );
+}
 
-  const data = await response.json();
+if (!response.ok) {
+  throw new Error(
+    `Track Changes API failed: ${response.status} ${response.statusText}`
+  );
+}
 
-  return data.summaryChanges || "";
+const data = await response.json();
+
+return data;
 }
 
 export async function compareQaReviews({ question, preQaReview, currentReview }) {

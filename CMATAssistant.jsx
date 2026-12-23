@@ -3591,6 +3591,27 @@ function QaReaderPane({ uploadedFiles }) {
     });
   };
 
+const extractUpdatedResponse = (text) => {
+  const content = String(text || "").trim();
+
+  if (!content) return "";
+
+  // Match Suggested/Revised subsection headings
+  const revisedPattern =
+    /(?:^|\n)\s*(?:#{1,6}\s*)?(?:\*{1,2})?\s*(?:Suggested\s*\/\s*Revised|Suggested|Revised)(?:\s+(?:Response|Revision|Version|Text))?\s*:?\s*(?:\*{1,2})?\s*(?:\r?\n|$)/i;
+
+  const match = revisedPattern.exec(content);
+
+  if (match) {
+    return content
+      .slice(match.index + match[0].length)
+      .trim();
+  }
+
+  // No subsection found: return complete content
+  return content;
+};
+
 const handleOpenTrackChanges = async () => {
   const fname = uploadedFiles?.[0]?.name;
   if (!fname) return;
@@ -3610,6 +3631,7 @@ const handleOpenTrackChanges = async () => {
     if (!documentId) {
       throw new Error("MongoDB document ID not found");
     }
+
  
     const itemEntries = Object.entries(session).filter(
       ([key, item]) =>
@@ -3629,21 +3651,52 @@ const handleOpenTrackChanges = async () => {
     }
  
     const rows = [];
+
  
     for (const [, item] of itemEntries) {
+      const originalResponse =
+  item.aiRecommendationOriginal ||
+  item.responses?.find(
+    (response) => response.label === "Response"
+  )?.value ||
+  "";
+
+const suggestedRevision =
+  item.aiRecommendationSuggested || "";
+
+const updatedResponse =
+  extractUpdatedResponse(suggestedRevision);
       const result = await answerTrackChangesQuestion({
         documentId,
         questionNumber: String(item.questionNumber),
-        nuid: session.__nuid
+        original: originalResponse,
+        updated: updatedResponse,
       });
- 
-      rows.push({
-        qNum: result.questionNumber,
-        question: result.question || "",
-        orig: result.aiRecommendationOriginal || "",
-        sugg: result.aiRecommendationSuggested || "",
-        summary: result.summaryChanges || ""
-      });
+
+    let summaryChanges = "";
+
+      const originalText = String(originalResponse || "").trim();
+      const updatedText = String(updatedResponse || "").trim();
+
+      if (!originalText && !updatedText) {
+        summaryChanges = "No responses available.";
+      } else if (!originalText) {
+        summaryChanges = "An updated response was added.";
+      } else if (!updatedText) {
+        summaryChanges = "No updated response available.";
+      } else if (originalText === updatedText) {
+        summaryChanges = "No changes.";
+      } else {
+        const summaryChanges = result.summaryChanges || "";
+      }
+
+    rows.push({
+  qNum: result.questionNumber,
+  question: result.question || item.question || "",
+  orig: originalResponse,
+  sugg: updatedResponse,
+  summary: result.summaryChanges || "",
+});
     }
  
     rows.sort((a, b) =>
