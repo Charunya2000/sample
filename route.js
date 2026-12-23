@@ -157,14 +157,37 @@ async function handler(request, context) {
     );
   }
 
+  //let body;
+
+  //if (
+    //request.method !== "GET" &&
+    //request.method !== "HEAD"
+  //) {
+    //body = await request.arrayBuffer();
+  //}
+
   let body;
 
+if (
+  request.method !== "GET" &&
+  request.method !== "HEAD"
+) {
   if (
-    request.method !== "GET" &&
-    request.method !== "HEAD"
+    segments.join("/") === "track-changes" &&
+    request.method === "POST"
   ) {
+    const payload = await request.json();
+
+    body = JSON.stringify({
+      ...payload,
+      nuid: currentUserNuid,
+    });
+
+    headers.set("Content-Type", "application/json");
+  } else {
     body = await request.arrayBuffer();
   }
+}
 
   try {
     console.log(
